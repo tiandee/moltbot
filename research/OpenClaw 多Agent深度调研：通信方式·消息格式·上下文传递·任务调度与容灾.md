@@ -118,41 +118,119 @@ sequenceDiagram
     
     Note over Director: 【关键】Agent 自主决策:<br/>在同一轮 tool_use 中<br/>发出多个 sessions_spawn 调用
 
-    loop 导演 Agent 发出 10 个 sessions_spawn tool_use
-        Director->>GW: tool_use: sessions_spawn({<br/>  task: "分镜N的视频 Prompt...",<br/>  agentId: "video-gen",<br/>  mode: "run"<br/>})
-        GW->>GW: 安全管控: 深度/并发/权限/沙箱检查
-        GW->>GW: 创建 childSessionKey<br/>"agent:video-gen:subagent:{uuid}"
-        GW->>GW: 注册 SubagentRunRecord<br/>+ 创建 TaskRecord(status=queued)
-        GW->>VideoA: method:"agent" 帧<br/>携带裁剪后的单分镜 Prompt
-        GW-->>Director: tool_result: {status:"accepted",<br/>childSessionKey: "...", runId: "..."}
+    loop 导演进程内 sessions_spawn 执行 (spawnSubagentDirect)
+        Director->>Director: 安全管控: 深度/并发/权限/沙箱<br/>生成 childSessionKey<br/>agent:video-gen:subagent:{uuid}
+        Director->>GW: sessions.patch (子会话元数据)
+        Director->>GW: method:"agent" (启动子运行, deliver/lane 等)
+        Director->>Director: registerSubagentRun<br/>SubagentRunRecord → runs.json<br/>TaskRecord 状态 → SQLite
+        GW->>VideoA: 子 Agent 运行帧<br/>携带裁剪后的单分镜 Prompt
+        Note over Director: tool_result 返回 LLM:<br/>{status:"accepted", childSessionKey, runId}
     end
     
-    Note over VideoA: 【跨进程架构特性】<br/>子 Agent 是独立 OS 进程<br/>即使 Gateway 崩溃，这些进程仍继续运行<br/>Gateway 重启后可通过 RPC 重新接管结果
+    Note over VideoA: 【跨进程架构特性】<br/>子 Agent 是独立 OS 进程<br/>即使 Gateway 崩溃，这些进程仍继续运行<br/>Gateway 重启后接管能力受通道/缓存限制（见下方容灾分支）
     
     par 10 个视频 Agent 并行渲染 (跨进程分布式)
         VideoA--)VideoA: 调用 Sora API 渲染 (耗时 5-10 分钟)
-        Note over GW: 【维度4: 状态持久化】<br/>TaskFlowRecord.status = "running"<br/>TaskRecord.progressSummary 实时更新<br/>持久化方式: 内存 Map + 文件落盘
+        Note over Director, GW: 【维度4: 状态持久化】<br/>SubagentRunRecord（runs.json）<br/>TaskRecord / progress（SQLite）<br/>单次 spawn 以 SubagentRun 为主,<br/>TaskFlow 为多步流程编排另层概念
     end
     
     alt 全部渲染成功
-        VideoA->>GW: Agent lifecycle event:<br/>phase="end", stopReason="end_turn"
-        GW->>GW: 更新 SubagentRunRecord:<br/>捕获 frozenResultText
-        GW-->>Director: 自动推送完成通知 (announce)<br/>frozenResultText 包含视频 URL 等结果
+        VideoA->>GW: lifecycle stream: phase="end"<br/>(与 assistant 的 stopReason 如 end_turn 无关)
+        GW->>GW: completeSubagentRun +<br/>freezeRunResultAtCompletion (frozenResultText, ~100KB 上限)
+        GW->>Director: runSubagentAnnounceFlow:<br/>task_completion 内部事件 + gateway.agent 注入父会话<br/>(若有未决子孙 run 可能 defer)
         Note over Director: 汇总所有子 Agent 结果
         Director->>GW: 返回最终合成结果给用户
         GW->>User: 推送最终制作成果
     else 某分镜渲染失败 (如 API 熔断)
-        VideoA--xGW: lifecycle error event:<br/>phase="error", error="Sora API 503"
-        GW->>GW: TaskRecord.status = "failed"<br/>仅标记该分镜失败,<br/>其他分镜不受影响
-        GW-->>Director: 推送失败通知
+        VideoA--xGW: lifecycle stream: phase="error"
+        GW->>GW: SubagentRunRecord/TaskRecord 标记失败<br/>仅该分镜失败, 其他分镜不受影响
+        GW->>Director: announce / 父会话跟进 (失败信息)
         Director->>GW: 自主决策: sessions_spawn<br/>重新发起失败分镜的渲染
     else Gateway 进程崩溃（容灾场景 - 架构设计目标）
         Note over GW: ❌ Gateway 进程 OOM/SIGKILL
         VideoA--)VideoA: 子 Agent 进程技术上独立于 Gateway<br/>（OS 进程级别隔离）
         Note over GW: ⚠️ 原生限制: 由于 Socket/RPC 通道断裂<br/>及 pairing 缓存失效，实际难以平滑接管
-        Note over GW: 🔄 需依赖 TaskFlowRecord.stateJson 快照<br/>人工介入或外部守护进程重试恢复
+        Note over Director, GW: 🔄 恢复需依赖已落盘的<br/>SubagentRunRecord / TaskRecord 等元数据<br/>（多步任务流另有 TaskFlowRecord.stateJson）<br/>人工介入或外部守护进程重试
     end
 ```
+
+#### 时序图导读（每一步在干什么）
+
+下面按**图中从上到下的箭头顺序**说明。主路径：**第 1～11 步**到 `par` 内第一条箭头；**不少预览里 `par` 内的 `Note` 不占 `autonumber`**，因此 **`alt`「全部渲染成功」首条箭头（lifecycle）会显示为第 12 步**（与你截图一致）。成功分支接续 **第 13～17 步**，失败分支 **第 18～21 步**；**网关崩溃**见 §五 分支③。若你的预览给 `Note` 也占号，整体可能顺延 1 号，以**箭头先后**为准即可。
+
+**一、消息进门：编导 → 路由 → 网关**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 1 | 编导发给路由 | 用户在 Slack/企微里发出指令和故事，相当于「工单进系统」。 |
+| 2 | 路由把结果交给 Gateway | 路由引擎按绑定规则想好：**这条消息该找哪个 Agent**（这里是导演），并带上 `matchedBy` 方便排查「为什么选中了它」。 |
+| 3 | Gateway 自己分配 SessionKey | 给这次对话**起一个会话钥匙**（长串 `agent:…`），后面所有轮次、子任务都挂在这把钥匙下，避免串台。 |
+
+**二、导演接单、装上下文、想方案**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 4 | Gateway → 导演：`agent` 帧 | 把用户原文（故事 + `/make_film` 等）**送进导演这一轮运行**；具体字段见 §4.1.1。 |
+| 5 | 导演自己推理 | 导演读上下文，用模型**拆剧本、想分镜、写各段的视频提示词**——这一步是「大脑在想」，还不一定开子任务。 |
+
+**三、拆成多个子任务：`loop` 里的一次 `sessions_spawn`（会重复多轮，例如 10 个分镜）**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 6 | 导演自己：校验 + 生成子会话 key | 每派一个活，先**数清楚层级、别超并发、权限够不够**，再给这个子任务**发一张新「工牌号」**（`childSessionKey`）。「**子会话解释**详见表下补充」 |
+| 7 | 导演 → Gateway：`sessions.patch` | 把子会话的**档案信息**写给网关存起来（谁是谁的子任务）。 |
+| 8 | 导演 → Gateway：`method:"agent"` | **导演侧发起**（`sessions_spawn` 工具链里 `callSubagentGateway`），**Gateway 控制面接单并调度**子会话的这一轮 run（派活给子视频工位）；不是 Gateway 无请求自启，也不是完全不经 Gateway。 |
+| 9 | 导演自己：登记入库 | **记账**：子任务 run 写进 `SubagentRunRecord`、任务状态进库，后面才能查进度、收尾、对账。 |
+| 10 | Gateway → 视频 Agent | 把**裁好的那一段分镜提示词**交给执行节点；后面 `Note` 表示工具返回「已接单」给模型（含 `runId` 等），导演知道「这一镜已派出去」。 |
+
+**补充：第 6、7 步里的「子会话」是干什么的？用户能感知吗？**
+
+- **用途（系统侧）**：每发起一次 `sessions_spawn`，就会为这次子任务分配唯一的 **`childSessionKey`**，并在网关侧形成对应的**子会话**记录。它是**内部的隔离与记账单位**：子 Agent 有自己的运行上下文（如 transcript、超时、lane、沙箱层级等），与导演会话分开；收尾、announce、配额与并发限制也按子会话对齐，避免无限套娃或与导演对话糊在一起。可把它想成：导演在大群里接工单，每派一个「分镜渲染」就**后台多开一张子工单**，不是要求用户再注册一个新账号。
+- **用户侧是否感知**：**一般感知不到「子会话」这个产品概念。** 编导仍在**原来的 Slack/企微对话**里和导演（机器人）交互，看到的是回复、进度与成片；除非产品**刻意**为每个子任务做单独线程、子频道或独立会话 UI，否则界面通常**不会**展示 `childSessionKey`，用户也不会觉得「我又多了一个聊天室」。
+
+**四、并行渲染：`par` 块**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 11 | 多个视频 Agent 各自干活 | 多路分镜**同时**去调视频 API（图里用 Sora 举例），耗时可很长。 |
+| （旁注） | `par` 内 Note：状态落在哪里 | 进度与结果**有持久化**（子 run 记录、任务表等；细节见维度 4）。**多数渲染器不给 `Note` 占 `autonumber`**，因此你不会在图上看到「第 12 步 = 这条 Note」。 |
+
+**五、收尾：`alt` 三种结局（接在 `par` 之后；三选一，不会同一次跑满三条）**
+
+> **编号说明（与常见 Mermaid 预览对齐）**：`par` 里一般只有 **第 11 步**（VideoA 自调用）会占号；**下一条带号箭头**常是 **`alt` 里「全部渲染成功」的 lifecycle**，即 **第 12 步**。接着 **第 13 步是 Gateway 自调用**（`completeSubagentRun` + `freezeRunResultAtCompletion`），**第 14 步**才是 **Gateway → 导演** 的 announce——若把 13 写成「子 Agent 上报 lifecycle」，就与预览**差了一位**。
+
+**分支 ①：全部渲染成功**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 12 | VideoA → Gateway | 子视频 Agent **正常跑完**，上报 **lifecycle** 结束（与 assistant 的 `stopReason` 不是一回事）。 |
+| 13 | Gateway 内部（自环） | **收尾子 run**并**冻结结果**：`completeSubagentRun` + `freezeRunResultAtCompletion`，写入 **`frozenResultText`**（约 100KB 上限）。 |
+| 14 | Gateway → 导演 | **Announce**：`runSubagentAnnounceFlow`，`task_completion` 内部事件 + **`gateway.agent`** 注入父会话；若有未决子孙 run 可能 **defer**。 |
+| 15 | 旁注（导演） | 导演在上下文里**汇总**各分镜结果，准备对外回复。 |
+| 16 | 导演 → Gateway | 把**要给用户看的终稿**交给网关（文案、链接、卡片等）。 |
+| 17 | Gateway → 用户 | **推到 Slack/企微**，编导收到最终制作成果。 |
+
+**第 14 步大白话（和「第 13 步存盘」差在哪？）**
+
+- **第 13 步**：子任务在系统里**结案**，结果收成 **`frozenResultText`**，相当于档案已经写好。
+- **第 14 步**：导演和子视频是**不同会话**；若不做这一步，导演的「聊天记录」里**还没有**「这一镜做完了、结果是什么」这条信息，下一轮模型**没法基于它继续编排或汇总**。所以网关再走 **`runSubagentAnnounceFlow`**：把「子任务完成」包装成 **内部事件**（`task_completion`），并通过再一次 **`gateway.agent` 调用** 灌进 **导演的会话**（像给导演塞一条**系统内部回执**，**不是**直接发到 Slack 给编导）。
+- **`defer`**：如果还有别的子 Agent **没跑完**，有时会**等凑齐再 announce**，避免导演先看到半截结果。
+
+
+**分支 ②：某一镜渲染失败（与分支 ① 二选一）**
+
+| 顺序 | 图上画了什么 | 白话说明 |
+|------|----------------|----------|
+| 18 | VideoA × Gateway | 子 Agent **报错**，lifecycle `phase="error"`（如上游 API 503）。 |
+| 19 | Gateway 内部 | **只记这一镜失败**，其它分镜**不连坐**。 |
+| 20 | Gateway → 导演 | 把失败信息 **announce / 跟进** 到父会话，导演知道哪一镜挂了。 |
+| 21 | 导演 → Gateway | 导演可 **再次 `sessions_spawn`**，只重试失败的那一段。 |
+
+**分支 ③：Gateway 进程崩溃（与上两分支二选一；多为旁注，箭头少）**
+
+- **含义**：网关进程被 OOM/SIGKILL 等干掉时，子 Agent **在操作系统里可能还活着**，但与网关之间的 **Socket/RPC 断了**，**不能指望自动无缝接管**。
+- **恢复**：依赖已落盘的 **SubagentRunRecord / TaskRecord** 等元数据（多步编排另有 **TaskFlowRecord.stateJson**），通常要 **人工或守护进程** 介入重试。
+- **编号**：这一支 **`Note` 多、箭头少**，不同渲染器对 `autonumber` 差异大；分享时强调「**灾备提醒，不是主路径**」即可。
 
 ---
 
@@ -609,6 +687,61 @@ OpenClaw Gateway 内部的实时双向通信抛弃了传统的 HTTP 轮询，转
 
 在多 Agent 协同（A2A）的复杂系统中，传统的自然语言交互虽然具备极强的泛化表达力，但在多层流转中极易引发“信息损耗”与“幻觉发散”。因此，OpenClaw 在底层跨 Agent 通信体系中强制推行 **Schema-Driven（强类型数据驱动）** 理念：摒弃模糊自由的对话形式（Free-style Chat），要求所有的上下文挂载、工具唤醒及状态反馈必须严格遵循预先定义的 JSON Schema 结构。以此锁定全链路 Prompt 数据的精准度，保障工业级自动化的绝对容错性。
 
+#### 4.1.1 Gateway 控制面：`method: "agent"` 请求帧与 `params`（对应 §2.5 时序图第④步）
+
+时序图第④步（Gateway 将故事文本送入导演会话）在**有线协议**上可对应为下面几条，避免与 Mermaid 里的参与者箭头字面混为一谈：
+
+- **帧形态**：经 WebSocket 发送 **`type: "req"`** 请求帧，`method` 为 **`"agent"`**（见下文 JSON 骨架）。
+- **正文落点**：用户侧字符串在 **`params.message`**；会话归属由 **`params.sessionKey`**，以及可选的 **`sessionId`**、**`agentId`** 等与路由/会话解析相关的字段共同决定。
+- **与 §4.2 的分工**：这里是 **控制面单次唤醒/续写** 的入口；**`AgentMessage`** 多模态块（§4.2）描述的是 **推理 transcript** 里已结构化的消息形状，二者不是同一层协议。
+
+**顶层请求帧**（与源码 `RequestFrameSchema` 一致，`src/gateway/protocol/schema/frames.ts`）：
+
+```json
+{
+  "type": "req",
+  "id": "req-1712678400001",
+  "method": "agent",
+  "params": { }
+}
+```
+
+**`params` 对象**（`AgentParamsSchema`，`src/gateway/protocol/schema/agent.ts`）中与「挂载用户故事 / 指令」最相关的字段如下；完整字段以仓库内 TypeBox 定义为准。
+
+| 字段 | 类型 | 含义（与时序图对应） |
+|------|------|----------------------|
+| `message` | string（必填，非空） | **编导发来的故事全文 + `/make_film` 等指令**，即入站用户文本 |
+| `idempotencyKey` | string（必填，非空） | 幂等键，重复同一键可避免重复起 run |
+| `sessionKey` | string（可选） | 绑定导演会话，例如 `agent:director:slack:channel:c0123film` |
+| `agentId` | string（可选） | 目标 Agent 实例，如 `director` |
+| `channel` / `accountId` / `threadId` 等 | 可选 | 渠道上下文（Slack/企微等），供路由与回执 |
+| `deliver` | boolean（可选） | 是否向外部渠道投递助手回复；编排内部跟进时可为 `false` |
+| `thinking` | string（可选） | 思考档位等推理提示 |
+| `attachments` | array（可选） | 附件（如上传的故事 `.txt` 经解析后的块） |
+| `extraSystemPrompt` | string（可选） | 额外系统提示，与默认 System Prompt 叠加（按实现策略） |
+| `internalEvents` / `inputProvenance` | 可选 | 内部事件或来源标注（子 Agent 回灌、跨会话等进阶路径） |
+
+**示意：编导在 Slack 发送故事大纲 + `/make_film`（字段名为说明性示例，值请替换为真实会话信息）**：
+
+```json
+{
+  "type": "req",
+  "id": "req-make-film-001",
+  "method": "agent",
+  "params": {
+    "message": "/make_film\n\n（以下为 1000 字故事正文……）",
+    "idempotencyKey": "slack-C0123-msg-1712678400",
+    "sessionKey": "agent:director:slack:channel:c0123film",
+    "agentId": "director",
+    "channel": "slack",
+    "deliver": true,
+    "thinking": "medium"
+  }
+}
+```
+
+Gateway 收到后校验 `params`，将会话与 `message` 交给运行时；**「上下文如何被裁剪与拼装成发给模型的 payload」** 不在这一帧里一次性传完，而是由 **Context Engine**（第五章）读取 transcript 与配置后组装。若需对照官方协议说明，可参见仓库内 `docs/gateway/protocol.md`。
+
 ### 4.2 AgentMessage 协议族与多模态块结构
 
 OpenClaw 摒弃了早期简单的 “User vs Assistant String” 模型，采用支持多模态嵌套的 `AgentMessage` 协议簇。整个通信网格遵循函数调用（Function Calling）范式，允许 `TextBlock`、`ToolUseBlock` 与 `ToolResultBlock` 等结构组件在一次通讯帧内自由原子组合。
@@ -853,6 +986,8 @@ classDiagram
 **按需组装, 物理隔离, 零信任——以最小信息量原则驱动每个 Agent 的认知边界。**
 
 OpenClaw 的上下文管理并不是简单地把"所有历史消息"塞给每个 Agent。它实现了一套**可插拔的 Context Engine 引擎体系**，通过精确的 Token 预算控制和物理级沙箱隔离，确保每个 Agent 只看到它该看到的信息。
+
+**与时序图 §2.5 第④步的衔接**：控制面上的 **`agent` 请求**（§4.1.1）只携带 **`params.message`** 与会话键等元数据；该字符串进入会话 **Transcript**（作为新的 user 轮次或等价记录）后，再由 **Context Engine**（本节 §5.2 起）按 `tokenBudget` 与各引擎优先级 **assemble** 成最终发给 LLM 的 `system` + `messages` + `tools` 等结构（见 §5.2 中 `AssembleResult` 示例）。因此「挂载到 Director 上下文」= **协议入站 `message`** + **持久化会话状态** + **引擎组装**，而不是单帧内传输完整上下文包。
 
 ### 5.2 Context Engine 插件化架构
 
