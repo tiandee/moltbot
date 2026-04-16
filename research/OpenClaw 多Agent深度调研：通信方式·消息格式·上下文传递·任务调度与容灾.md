@@ -13,7 +13,7 @@
 
 | 维度 | 核心问题 | 一句话概括 |
 |---|---|---|
-| **维度 1：通信方式** | 消息怎么找到正确的 Agent？ | 8 层 Binding 零 Token 路由 + `sessions_spawn` 异步远程调用 |
+| **维度 1：通信方式** | 消息怎么找到正确的 Agent？ | 8 层 Binding 零 Token 路由 + `sessions_spawn` 子任务下发（默认：进程内；ACP 路径：跨进程远程） |
 | **维度 2：消息格式** | Agent 之间说的是什么"语言"？ | Schema-Driven 强类型 JSON 契约 + 生命周期事件流 |
 | **维度 3：上下文传递** | 每个 Agent 看到多少信息？ | Context Engine 可插拔引擎 + 物理级沙箱隔离 |
 | **维度 4：任务调度与容灾** | 任务崩了怎么办？谁还活着？ | 三层状态机 + SQLite 持久化 + 局部断点续传 |
@@ -39,43 +39,98 @@
 
 正是底层的纯粹性与业务层的高度可配置性，共同支撑起了接下来的高度自治运转。
 
+但从工程实现看，`sessions_spawn` 在 OpenClaw 中有两条可切换的执行路径：默认 `runtime="subagent"`（同 Gateway 进程内调度）与 `runtime="acp"`（独立子进程，可选远端 Gateway）。这两条路径在**进程边界、故障域、链路时延**上的差异足够大，如果只画一张图会把关键语义混在一起，因此 2.3 节按 runtime 分成两张核心流程图。
+
 ### 2.3 核心流转过程
+
+为方便阅读，先给一个对照视角：
+- **图一（subagent）**：关注“最低链路开销”的默认落地方式，突出进程内调度与快速回传。
+- **图二（acp）**：关注“进程隔离 + 跨机分布式”扩展方式，新增 `AcpClient/AcpServer/AcpGatewayAgent` 与远端 Gateway 路径。
+
+`sessions_spawn` 支持两种 `runtime`，进程边界完全不同，下面分别展开。
+
+#### 图一：默认路径（`runtime="subagent"`）— 所有参与者共享同一 Gateway 进程
 
 ```mermaid
 %%{init: {'themeVariables': {'fontSize': '16px', 'edgeLabelBackground': '#fff'}, 'flowchart': {'nodeSpacing': 30, 'rankSpacing': 60}}}%%
 flowchart LR
-    A["👤 编导发送消息"] --> B["🔀 Gateway 路由引擎<br/>8 层 Binding 匹配"]
-    B --> C["🎬 导演 Agent<br/>自主推理·剧本拆解"]
-    C -->|"同一轮 tool_use<br/>发出多个 sessions_spawn"| D["⚙️ Gateway 控制面<br/>安全管控 + 会话创建"]
-    D --> E1["🎥 视频 Agent #1<br/>分镜 1~3"]
-    D --> E2["🎥 视频 Agent #2<br/>分镜 4~6"]
-    D --> E3["🎵 音效配乐 Agent<br/>BGM + SFX"]
-    D --> E4["🎥 视频 Agent #3<br/>分镜 7~10"]
-    E1 -->|"frozenResultText<br/>自动推送"| F["🎬 导演 Agent<br/>汇总全部结果"]
-    E2 -->|"frozenResultText"| F
-    E3 -->|"frozenResultText"| F
-    E4 -->|"frozenResultText"| F
+    subgraph GWP["Gateway 单进程（导演 Agent + 子 Agent 均在此进程内）"]
+        A["👤 编导发送消息"] --> B["🔀 Gateway 路由引擎<br/>8 层 Binding 匹配"]
+        B --> C["🎬 导演 Agent<br/>自主推理·剧本拆解"]
+        C -->|"同一轮 tool_use<br/>发出多个 sessions_spawn"| D["⚙️ Gateway 控制面<br/>安全管控 + 会话创建"]
+        D --> E1["🎥 视频 Agent #1<br/>分镜 1~3"]
+        D --> E2["🎥 视频 Agent #2<br/>分镜 4~6"]
+        D --> E3["🎵 音效配乐 Agent<br/>BGM + SFX"]
+        D --> E4["🎥 视频 Agent #3<br/>分镜 7~10"]
+    end
+    E1 & E2 & E3 & E4 -->|"frozenResultText 自动推送"| F["🎬 导演 Agent<br/>汇总全部结果"]
     F --> G["📤 推送最终成片<br/>给编导"]
 
-    style A fill:#3498db,color:white,font-size:16px
-    style B fill:#e67e22,color:white,font-size:16px
-    style C fill:#2ecc71,color:white,font-size:16px
-    style D fill:#e67e22,color:white,font-size:16px
-    style E1 fill:#9b59b6,color:white,font-size:16px
-    style E2 fill:#9b59b6,color:white,font-size:16px
-    style E3 fill:#1abc9c,color:white,font-size:16px
-    style E4 fill:#9b59b6,color:white,font-size:16px
-    style F fill:#2ecc71,color:white,font-size:16px
-    style G fill:#3498db,color:white,font-size:16px
+    style A fill:#3498db,color:white
+    style B fill:#e67e22,color:white
+    style C fill:#2ecc71,color:white
+    style D fill:#e67e22,color:white
+    style E1 fill:#9b59b6,color:white
+    style E2 fill:#9b59b6,color:white
+    style E3 fill:#1abc9c,color:white
+    style E4 fill:#9b59b6,color:white
+    style F fill:#2ecc71,color:white
+    style G fill:#3498db,color:white
 ```
 
-> **关键机制**: "并行"并非框架自动编排的，而是导演 Agent **自主推理**后决定在同一轮回复中发出**多个 `sessions_spawn` tool_use 调用**，Gateway 分别执行创建子 Agent 会话。Agent 是自主决策者，Gateway 是忠实执行者。
+> **默认路径特点**：调度路径为 `spawnSubagentDirect → callSubagentGateway`，全程进程内完成，延迟最低；代价是 **Gateway 崩溃时导演 Agent 与所有子 Agent 一并终止**。
+
+#### 图二：ACP 路径（`runtime="acp"`）— 独立子进程 + 可选远端 Gateway
+
+```mermaid
+%%{init: {'themeVariables': {'fontSize': '16px', 'edgeLabelBackground': '#fff'}, 'flowchart': {'nodeSpacing': 40, 'rankSpacing': 70}}}%%
+flowchart LR
+    subgraph LOCAL["本地 Gateway 进程"]
+        A2["👤 编导发送消息"] --> B2["🔀 路由引擎"]
+        B2 --> C2["🎬 导演 Agent<br/>自主推理·剧本拆解"]
+        C2 -->|"sessions_spawn<br/>runtime='acp'"| D2["⚙️ Gateway 控制面"]
+        D2 --> ACPC["🔌 AcpClient<br/>Gateway 侧"]
+    end
+
+    subgraph ACPPROC["独立 OS 子进程（Gateway 崩溃后仍可存活）"]
+        ACPS["🔧 AcpServer<br/>+ AcpGatewayAgent<br/>stdio ↔ WebSocket 桥接"]
+    end
+
+    subgraph REMOTE["远端 Gateway 进程（可选·跨机分布式）"]
+        RGW["⚙️ Remote Gateway<br/>控制面"]
+        RGW --> F1["🎥 子 Agent #1<br/>分镜 1~3"]
+        RGW --> F2["🎥 子 Agent #2<br/>分镜 4~6"]
+        RGW --> F3["🎵 子 Agent #3<br/>BGM + SFX"]
+    end
+
+    ACPC -->|"NDJSON over stdio"| ACPS
+    ACPS -->|"WebSocket wss://"| RGW
+    F1 & F2 & F3 -->|"frozenResultText"| RGW
+    RGW -->|"via WebSocket"| ACPS
+    ACPS -->|"via stdio"| ACPC
+    ACPC -->|"结果注入父 Agent"| C2
+    C2 --> OUT2["📤 推送最终成片<br/>给编导"]
+
+    style A2 fill:#3498db,color:white
+    style B2 fill:#e67e22,color:white
+    style C2 fill:#2ecc71,color:white
+    style D2 fill:#e67e22,color:white
+    style ACPC fill:#f39c12,color:white
+    style ACPS fill:#d35400,color:white
+    style RGW fill:#e67e22,color:white
+    style F1 fill:#9b59b6,color:white
+    style F2 fill:#9b59b6,color:white
+    style F3 fill:#1abc9c,color:white
+    style OUT2 fill:#3498db,color:white
+```
+
+> **ACP 路径特点**：`AcpClient`（本地 Gateway 侧）通过 **NDJSON over stdio** 与独立子进程 `AcpServer` 通信；`AcpServer` 内置 `AcpGatewayAgent`，可进一步通过 **WebSocket（`wss://`）** 连接远端 Gateway，将子 Agent 的实际执行卸载到另一台机器。本地 Gateway 崩溃后，独立子进程不受影响（但 stdio 通道断裂需外部守护恢复）。适合跨机分布式或需要进程隔离的场景，详见 §3.4.1。
 
 > 💡 **概念解析：什么是 `sessions_spawn`？**
-> `sessions_spawn` 是 OpenClaw 提供给 Agent 的**内置核心层级工具（Tool）**，充当了 Agent 间“子任务分发”的 RPC 调度机制。
+> `sessions_spawn` 是 OpenClaw 提供给 Agent 的**内置核心层级工具（Tool）**，充当了 Agent 间"子任务分发"的 RPC 调度机制。"并行"并非框架自动编排的，而是导演 Agent **自主推理**后决定在同一轮回复中发出**多个 `sessions_spawn` tool_use 调用**，Gateway 分别执行——Agent 是自主决策者，Gateway 是忠实执行者。
 > - **发起**：父 Agent 在推理时主动调用该工具下发任务（`task`）。
-> - **中继**：Gateway 拦截此 tool_use，在完成安全校验（层级深度、沙箱限制等）后，生成专属的 `childSessionKey`。
-> - **闭环**：目标子 Agent 在独立沙箱中异步执行，执行完毕后系统将结果以 `frozenResultText` 的形式**自动推送（Push）**回父 Agent，无需父 Agent 轮询（Poll）等待。
+> - **中继**：Gateway 拦截此 tool_use，完成安全校验（层级深度、沙箱限制等）后生成专属的 `childSessionKey`。默认路径在进程内直接创建子 Agent；ACP 路径通过 `AcpClient` 转发给独立子进程 `AcpServer`，可进一步路由到远端 Gateway。
+> - **闭环**：目标子 Agent 异步执行完毕后，系统将结果以 `frozenResultText` 的形式**自动推送（Push）**回父 Agent，无需父 Agent 轮询（Poll）等待。
 
 ### 2.4 场景痛点
 
@@ -93,15 +148,15 @@ sequenceDiagram
     
     box rgba(41,128,185,0.15) Gateway Process [OpenClaw Gateway · 独立 OS 进程]
         participant Router as Routing Engine<br/>(8 层 Binding 优先级)
-        participant GW as Gateway 控制面<br/>(会话管理 + 状态持久化)<br/>进程崩溃不影响子 Agent
+        participant GW as Gateway 控制面<br/>(会话管理 + 状态持久化)<br/>默认路径: 子Agent同进程<br/>ACP路径: 崩溃不影响子进程
     end
     
-    box rgba(46,204,113,0.15) Process A [导演Agent·独立OS进程]
-        participant Director as 导演 Agent<br/>(Node.js/Python 进程 · PID:xxxx)<br/>可运行于远程机器或本地 Tmux
+    box rgba(46,204,113,0.15) 导演Agent [默认与Gateway同进程 · ACP路径时独立]
+        participant Director as 导演 Agent<br/>(默认: Gateway进程内会话调度<br/>ACP: 独立OS进程·可远程)
     end
     
-    box rgba(155,89,182,0.15) B/C/D... [子Agent进程池·跨进程分布式]
-        participant VideoA as 视频生成 Agent<br/>(独立 OS 进程 · 可远程)<br/>JSON-RPC / StdIO 通信
+    box rgba(155,89,182,0.15) 子Agent [默认与Gateway同进程 · ACP路径时独立进程]
+        participant VideoA as 视频生成 Agent<br/>(默认: Gateway进程内<br/>ACP: 独立进程·NDJSON over stdio)
     end
 
     User->>Router: 发送 "/make_film [1000字故事.txt]"
@@ -127,9 +182,9 @@ sequenceDiagram
         Note over Director: tool_result 返回 LLM:<br/>{status:"accepted", childSessionKey, runId}
     end
     
-    Note over VideoA: 【跨进程架构特性】<br/>子 Agent 是独立 OS 进程<br/>即使 Gateway 崩溃，这些进程仍继续运行<br/>Gateway 重启后接管能力受通道/缓存限制（见下方容灾分支）
+    Note over VideoA: 【进程架构特性（取决于 runtime）】<br/>默认路径(subagent): 子Agent与Gateway同进程<br/>Gateway崩溃则一起挂<br/>ACP路径: 独立OS进程, Gateway崩溃后可继续运行<br/>但通道断裂需外部守护恢复
     
-    par 10 个视频 Agent 并行渲染 (跨进程分布式)
+    par 10 个视频 Agent 并行渲染
         VideoA--)VideoA: 调用 Sora API 渲染 (耗时 5-10 分钟)
         Note over Director, GW: 【维度4: 状态持久化】<br/>SubagentRunRecord（runs.json）<br/>TaskRecord / progress（SQLite）<br/>单次 spawn 以 SubagentRun 为主,<br/>TaskFlow 为多步流程编排另层概念
     end
@@ -148,13 +203,15 @@ sequenceDiagram
         Director->>GW: 自主决策: sessions_spawn<br/>重新发起失败分镜的渲染
     else Gateway 进程崩溃（容灾场景 - 架构设计目标）
         Note over GW: ❌ Gateway 进程 OOM/SIGKILL
-        VideoA--)VideoA: 子 Agent 进程技术上独立于 Gateway<br/>（OS 进程级别隔离）
+        VideoA--)VideoA: ACP路径: 子进程技术上独立于Gateway<br/>默认路径: 同进程, 一起终止
         Note over GW: ⚠️ 原生限制: 由于 Socket/RPC 通道断裂<br/>及 pairing 缓存失效，实际难以平滑接管
         Note over Director, GW: 🔄 恢复需依赖已落盘的<br/>SubagentRunRecord / TaskRecord 等元数据<br/>（多步任务流另有 TaskFlowRecord.stateJson）<br/>人工介入或外部守护进程重试
     end
 ```
 
 #### 时序图导读（每一步在干什么）
+
+**适用范围**：下表按图中**主箭头**解读，对应 **`runtime="subagent"`（默认）**：`loop` 内为 `spawnSubagentDirect` → `callSubagentGateway` → 同 Gateway 进程内调度。图中参与者框与 `Note` 里已用「默认 / ACP」对照进程边界；若使用 **`runtime="acp"`**（独立子进程、可选远端 Gateway、NDJSON over stdio + WebSocket），**不逐条套用本编号**，完整链路见 **§3.4.1**。
 
 下面按**图中从上到下的箭头顺序**说明。主路径：**第 1～11 步**到 `par` 内第一条箭头；**不少预览里 `par` 内的 `Note` 不占 `autonumber`**，因此 **`alt`「全部渲染成功」首条箭头（lifecycle）会显示为第 12 步**（与你截图一致）。成功分支接续 **第 13～17 步**，失败分支 **第 18～21 步**；**网关崩溃**见 §五 分支③。若你的预览给 `Note` 也占号，整体可能顺延 1 号，以**箭头先后**为准即可。
 
@@ -407,9 +464,11 @@ SessionKey 格式规范:
 | `per-channel-peer` | `agent:{id}:{channel}:direct:{peerId}` | 跨渠道身份隔离 |
 | `per-account-channel-peer` | `agent:{id}:{channel}:{accountId}:direct:{peerId}` | 最严格隔离 |
 
-### 3.4 Agent 间通信 — sessions_spawn 远程任务下发
+### 3.4 Agent 间通信 — sessions_spawn 子任务下发机制（两种 runtime 路径）
 
-Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必须通过 Gateway 的核心 RPC 指令 `sessions_spawn` 机制进行中继。
+Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必须通过 Gateway 的核心工具 `sessions_spawn` 机制进行中继。`sessions_spawn` 支持两种 `runtime` 路径：
+- **`runtime="subagent"`（默认）**：子 Agent 在**同一 Gateway 进程内**以异步会话方式执行，隔离级别为会话级（不同 `sessionKey` + Context Engine 裁剪），Gateway 崩溃则全部一起挂。
+- **`runtime="acp"`（需显式配置 `acp.enabled=true` + `acpx` 插件）**：通过 `child_process.spawn` **拉起独立子进程**，父子进程以 NDJSON over stdio 通信，子进程可作为网桥连接远端 Gateway，实现真正的跨机器远程调用。详见 §3.4.1。
 
 > ⚠️ **架构前置约定：严格禁止主动轮询（No-Polling Policy）**
 >
@@ -420,6 +479,8 @@ Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必
 > 因此，OpenClaw 在架构底层确立了一项强制规范：**严禁父 Agent 试图循环打探或调用查询工具去监测 Subagent 的运行状态。**当父 Agent 派发完长耗时子任务后，必须立即终止当前的执行推理（End Turn），进入零物理资源占用的「挂机休眠（Suspended）」状态，主动将后续控制权全权交还给事件驱动系统。
 
 **sessions_spawn 完整请求参数（源自 `SpawnSubagentParams` 类型）:**
+
+**路径一：`runtime="subagent"`（默认，省略 runtime 即走此路径——子 Agent 在同一 Gateway 进程内执行）：**
 
 ```json
 {
@@ -446,6 +507,20 @@ Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必
   "attachMountPath": "inputs/scene-01"
 }
 ```
+
+**路径二：`runtime="acp"`（跨进程/可远程——需要 `acp.enabled=true` + `acpx` 后端插件）：**
+
+```json
+{
+  "runtime": "acp",
+  "task": "根据以下 Prompt 生成一段 5 秒的视频：a cyberpunk cat walking in neon rain, pan right",
+  "label": "Scene-01 Video Generation",
+  "agentId": "video-gen",
+  "mode": "run"
+}
+```
+
+> **注意**：`runtime="acp"` 路径当前不支持 `attachments` 和 `lightContext`；子进程连接的 Gateway 地址取决于 OpenClaw 配置中的 `gateway.remote.url`（详见 §3.4.1）。
 
 **sessions_spawn 完整响应（`SpawnSubagentResult` 类型）:**
 
@@ -480,6 +555,69 @@ Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必
 - **`modelApplied`**：指示对应 Agent 预分配的底层大语言模型参数及运行配置已成功加载就绪。
 - **`note` (应用防锁死策略)**：这是**框架针对模型特制的防死锁系统指令（Safeguard Prompt）**。其核心含义为：告知系统使用自动 Push 机制返回结果，强制要求父 Agent 放弃继续等待执行序列，明确禁止使用任何查询请求（Poll）或自我休眠指令（Sleep）产生多余的 Token 空耗，直至完结事件以异步形式下发至上下文中。
 - **`attachments`**：附件系统挂载校验回执。若系统在此前层级传入参考文件素材（如 245KB 单帧图片），此处返回对象包含跨空间文件读写的高维校验结果（如 `sha256` 完整度验证及 `relDir` 隔离域挂载相对路径），确保目标 Subagent 的工作区正常持有关联资源。
+
+### 3.4.1 `runtime="acp"` 远程调用完整流程
+
+#### 两层通信架构
+
+ACP 路径的「远程」能力并非在 ACP 协议层直接跨机通信，而是通过**两层架构叠加**实现：
+
+| 层次 | 连接双方 | 协议 | 是否跨机 |
+|------|---------|------|---------|
+| 第一层（ACP 本体） | 本地父进程 ↔ 本地 `openclaw acp` 子进程 | **NDJSON over stdio**（`@agentclientprotocol/sdk`） | 否，仅本地 |
+| 第二层（OpenClaw 扩展） | `openclaw acp` 子进程 ↔ OpenClaw Gateway | **WebSocket**（标准 Gateway 控制面协议） | **可以**，取决于 Gateway URL 配置 |
+
+子进程充当**网桥**：从 stdio 收到 ACP 的 `PromptRequest`，翻译成标准 `chat.send` 后通过 WebSocket 发给 Gateway，再把 Gateway 流式返回的事件翻译成 ACP `SessionNotification` 回传 stdio。
+
+```mermaid
+flowchart LR
+    subgraph local [本地机器]
+        Parent["父Agent / Gateway<br/>sessions_spawn(runtime=acp)"]
+        ACP["openclaw acp 子进程<br/>AcpGatewayAgent 网桥"]
+        Parent -- "NDJSON over stdio<br/>(ACP协议层)" --> ACP
+    end
+    subgraph remote [远端机器（可选）]
+        RemoteGW["OpenClaw Gateway<br/>(不感知ACP来源)"]
+    end
+    ACP -- "WebSocket<br/>chat.send / events" --> RemoteGW
+    RemoteGW -- "流式 agent events" --> ACP
+    ACP -- "SessionNotification<br/>via stdio" --> Parent
+```
+
+#### 远端 Gateway URL 配置方式（三种，优先级递降）
+
+子进程（`openclaw acp`）启动后通过自身的 `loadConfig()` 读取 Gateway 地址（`src/gateway/connection-details.ts`）。父子进程共享同一份 OpenClaw 配置，因此父进程已配置的 `gateway.mode=remote` 对子进程自动生效。
+
+**方式一：OpenClaw 配置文件（推荐）**
+```yaml
+gateway:
+  mode: remote
+  remote:
+    url: wss://remote-machine.example.com/ws
+```
+
+**方式二：环境变量（子进程继承父进程环境）**
+```bash
+export OPENCLAW_GATEWAY_URL=wss://remote-machine.example.com/ws
+```
+
+**方式三：CLI 参数（仅手动调试场景）**
+```bash
+openclaw acp --url wss://remote-machine.example.com/ws
+```
+
+**默认不传** `gatewayUrl` 时，子进程连接**本地 Gateway**（`ws://127.0.0.1:{port}`），无跨机效果。
+
+#### AcpGatewayAgent 桥接机制
+
+子进程内的 `AcpGatewayAgent`（`src/acp/translator.ts`）是整条链路的翻译层：
+
+1. **ACP → Gateway**：收到 `PromptRequest` 后，调用 `this.gateway.request("chat.send", {...})` 发给 Gateway
+2. **Gateway → ACP**：监听 Gateway 的 `agent.event` 流式事件，翻译为 `SessionNotification`（`agent_message_chunk`、`tool_call` 等类型），通过 stdio 回传父进程
+
+远端 Gateway **完全不感知** 请求来自 ACP 还是其他客户端（CLI、Web 等），按照标准 Agent 会话流程处理。因此**远端 Gateway 不需要任何额外的「ACP 支持」**。
+
+**安全约束**：`ws://` 连接非回环地址会被 `connection-details.ts` 的安全校验拒绝，远端必须使用 `wss://`（或配合 SSH 隧道 / Tailscale 等方案）。
 
 ### 3.5 子 Agent Spawn 的安全管控机制
 
@@ -1495,7 +1633,7 @@ sequenceDiagram
 
 | 维度 | 核心机制 | 涉及核心源码模块 | 关键数据结构 |
 |---|---|---|---|
-| **三、通信方式** | 8 层 Binding 零 Token 路由 + sessions_spawn 远程调用 | `src/routing/resolve-route.ts`<br/>`src/agents/subagent-spawn.ts` | `ResolvedAgentRoute`<br/>`SpawnSubagentParams`<br/>`SpawnSubagentResult` |
+| **三、通信方式** | 8 层 Binding 零 Token 路由 + sessions_spawn 子任务下发（默认进程内；ACP 路径跨进程远程） | `src/routing/resolve-route.ts`<br/>`src/agents/subagent-spawn.ts`<br/>`src/acp/client.ts` | `ResolvedAgentRoute`<br/>`SpawnSubagentParams`<br/>`SpawnSubagentResult` |
 | **四、消息格式** | Schema-Driven 多内容块 AgentMessage + 结构化 JSON 契约 + 事件流 | `src/gateway/server-chat.ts`<br/>`src/agents/subagent-registry.types.ts` | `AgentMessage`<br/>`AgentEventPayload`<br/>`SubagentRunRecord` |
 | **五、上下文传递** | Context Engine 可插拔引擎 + Token 预算组装 + 物理级沙箱隔离 | `src/context-engine/types.ts`<br/>`src/context-engine/registry.ts` | `AssembleResult`<br/>`CompactResult`<br/>`ContextEngineInfo` |
 | **六、任务调度与容灾** | 三层状态机 (Flow/Task/Run) + SQLite 持久化 + 局部断点续传 | `src/tasks/task-registry.types.ts`<br/>`src/tasks/task-executor.ts`<br/>`src/tasks/task-flow-registry.types.ts` | `TaskFlowRecord`<br/>`TaskRecord`<br/>`TaskStatusSnapshot` |
@@ -1514,12 +1652,12 @@ sequenceDiagram
 
 在评估多 Agent 系统的架构复杂度与设计初衷时，**进程边界**是一个核心的区分维度。本节从 OS 进程视角深度对比 OpenClaw 与 Claude Code 的架构差异。
 
-| 维度 | Claude Code | OpenClaw |
-|---|---|---|
-| **物理形态** | **单进程（Single-process）**。终端中的 Bun 进程内通过异步 Promise 循环启动子 Agent，所有上下文实例共享同一内存堆 | **跨进程（Cross-process）**。子 Agent 可以是远程机器上的 Python 进程，或本地 `sessions_spawn` 派生的独立 Node.js/Go/Bash OS 进程（常挂载于 Tmux） |
-| **通信机制** | **进程内通信（IPC）**。内存级指针/对象引用传递，成本极低 | **远程过程调用（RPC）**。通过 JSON-RPC 2.0 或 StdIO 管道进行网络序列化通信 |
-| **Prompt Cache 复用** | 主 Agent 的 Prompt Cache 可**无缝复用**给 Fork Agent（同一内存堆直接拷贝 `CacheSafeParams`） | 子 Agent 需独立维护缓存上下文，跨进程传递需显式序列化，无法直接共享内存对象 |
-| **容灾生命周期** | **一损俱损**。强杀 `claude` 进程会导致所有后台子 Agent 同时被 OS 终止，依赖 JSONL Transcript 文件重启恢复 | **进程级隔离是物理前提，但非充分条件**。原生 OpenClaw 中 Gateway 崩溃后，子 Agent 虽作为独立 OS 进程继续运行，但由于 Socket/RPC 通道断裂及 `pairing required` 缓存问题，**无法自动平滑接管**。实际恢复需依赖 TaskFlowRecord 快照人工介入或外部守护进程重试 |
+| 维度 | Claude Code | OpenClaw `runtime="subagent"`（默认） | OpenClaw `runtime="acp"`（需 acpx 插件） |
+|---|---|---|---|
+| **物理形态** | **单进程**。Bun 进程内异步 Promise 循环，所有子 Agent 共享同一内存堆 | **同进程**。子 Agent 在 Gateway 进程内以异步会话调度执行，隔离级别为 `sessionKey` + Context Engine | **跨进程**。`child_process.spawn` 拉起独立子进程，可配置连接远端 Gateway 实现跨机调用 |
+| **通信机制** | **进程内**。内存级指针/对象引用传递 | **进程内**。Gateway `agent` 方法调用，无网络序列化 | **两层混合**：父 ↔ 子进程 = NDJSON over stdio；子进程 ↔ Gateway = WebSocket |
+| **Prompt Cache** | 同一内存堆直接拷贝 `CacheSafeParams`，**无缝复用** | 各会话独立管理上下文，但仍在同一进程内存中 | 子进程独立维护缓存上下文，跨进程需显式序列化 |
+| **容灾** | **一损俱损**。强杀进程导致所有子 Agent 终止 | **一损俱损**。Gateway 崩溃则子 Agent 同时终止（同进程） | **子进程可独立存活**，但 stdio/WebSocket 通道断裂，需外部守护或人工恢复 |
 
 **架构哲学差异：**
 
@@ -1528,18 +1666,23 @@ sequenceDiagram
   - 优势：通信零开销、缓存无缝共享、启动延迟极低
   - 代价：无法利用多机分布式算力，单进程 OOM 会导致全局崩溃
 
-- **OpenClaw = 微服务（Microservices）中的网络与 IPC 通信嵌套**
-  - 子 Agent 是**独立的 OS 级进程**，可能分布在不同机器上
-  - 优势：支持多语言混合编排（Python/Node.js/Go）、天然分布式扩展、单机崩溃不影响全局
-  - 代价：状态同步需序列化、RPC 通信开销、上下文传递需显式设计
+- **OpenClaw 默认路径 (`runtime="subagent"`) = 同进程内异步会话调度**
+  - 与 Claude Code 类似，子 Agent 是同一 Gateway 进程内的**会话级隔离上下文**
+  - 优势：无网络序列化、开箱即用、调度延迟低
+  - 代价：与 Claude Code 一样，Gateway 崩溃则全部一起挂
 
-**简单总结**：Claude Code 的 `runAgent()` 是**进程内嵌套调用**（逻辑 Agent 架构，物理单体进程），而 OpenClaw 的 `sessions_spawn` 是**跨进程远程调用**（逻辑 Agent 架构，物理分布式进程）。这一根本差异决定了两者在通信成本、缓存策略和容灾模型上的截然不同的工程取舍。
+- **OpenClaw ACP 路径 (`runtime="acp"`) = 跨进程/可远程的混合架构**
+  - 子 Agent 是**独立 OS 进程**，通过 ACP 子进程网桥可连接远端 Gateway
+  - 优势：支持跨机调度、子进程级隔离、可对接不同后端实现
+  - 代价：需要 `acp.enabled=true` + `acpx` 插件、stdio/WebSocket 通信开销、远端必须配置 `wss://`
+
+**简单总结**：Claude Code 的 `runAgent()` 是**进程内嵌套调用**；OpenClaw 的 `sessions_spawn` **默认也是进程内会话调度**（`runtime="subagent"`），只有显式指定 `runtime="acp"` 并安装 `acpx` 插件后才是**真正的跨进程远程调用**。详见 §3.4 与 §3.4.1。
 
 > ⚠️ **重要澄清：架构设计目标 vs 原生实现现状**
 > 
-> 上表中的容灾描述（Gateway 崩溃后子 Agent 继续运行并可接管）是**架构设计的理论能力**，而非原生 OpenClaw 开箱即用的实际行为。根据社区 Issue 反馈，原生框架存在以下限制：
-> - Gateway 崩溃后 Socket/RPC 通道断裂，子 Agent 成为"孤儿进程"
+> 上表中 ACP 路径的容灾描述（子进程可独立存活）是 `runtime="acp"` 的实际能力，但自动恢复仍有以下限制：
+> - Gateway 崩溃后 WebSocket 通道断裂，子进程虽然还活着但无法自动重连交付结果
 > - 重启后常报 `gateway closed (1008): pairing required` 错误，无法自动重新配对
-> - Windows 环境下 `sessions_spawn` 甚至可能引发 Gateway 级联崩溃
+> - 默认路径 `runtime="subagent"` 则与 Claude Code 一样，Gateway 崩溃全部终止
 > 
-> 要实现表中描述的容灾能力，需要额外开发：**外部守护进程轮询**、**TaskFlowRecord 状态机持久化增强**、**自定义配对恢复机制**等自研中间件加固。
+> 要实现完整的容灾自动恢复，仍需额外开发：**外部守护进程**、**TaskFlowRecord 状态持久化增强**、**自定义配对恢复机制**等加固措施。
