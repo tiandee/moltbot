@@ -38,8 +38,19 @@
   - **`agentId: "video-gen"` (视频生成)**：一个被挂载了前述底层 `video-generate-tool` 能力的执行节点。
 
 正是底层的纯粹性与业务层的高度可配置性，共同支撑起了接下来的高度自治运转。
-
 但从工程实现看，`sessions_spawn` 在 OpenClaw 中有两条可切换的执行路径：默认 `runtime="subagent"`（同 Gateway 进程内调度）与 `runtime="acp"`（独立子进程，可选远端 Gateway）。这两条路径在**进程边界、故障域、链路时延**上的差异足够大，如果只画一张图会把关键语义混在一起，因此 2.3 节按 runtime 分成两张核心流程图。
+
+#### OpenClaw 里如何把上述「实例」落到配置
+
+业务上的「导演 / 视频 / 音效」在工程上由 **`openclaw.json`（默认 `~/.openclaw/openclaw.json`）+ 工作区文件 + 路由绑定** 拼出来，而不是改 OpenClaw 源码：
+
+1. **`agents.list`**：为每个逻辑 Agent 声明一条记录，至少包含 **`id`**（即路由与 `sessions_spawn` 里使用的 `agentId`，例如 `director`、`video-gen`）。还可配置 **`name`**、**`workspace`**、**`agentDir`**、**`model`**、**`tools`**、**`skills`**、**`subagents.allowAgents`**（父 Agent 允许把子任务派发到哪些 `agentId`）等。类型与字段语义见仓库 `src/config/types.agents.ts`（`AgentConfig`）。
+2. **`agents.defaults`**：所有 Agent 共用的默认值（默认 workspace、模型、沙箱、技能等）。与运行时工作区契约、首回合注入的 `AGENTS.md` / `SOUL.md` 等说明见 `docs/concepts/agent.md`。
+3. **CLI（多 Agent 时常用）**：`openclaw agents list`、`openclaw agents add <name> --workspace <dir>`、`openclaw agents bind --agent <id> --bind <channel[:accountId]>` 等，用于增删 Agent 与把渠道流量钉到指定 `id`。完整子命令与绑定语义见 `docs/cli/agents.md`。
+4. **工作区内的「人设 / 流程」**：在对应 **`workspace`** 目录下维护 `AGENTS.md`、`SOUL.md`、`TOOLS.md` 等，由 Gateway 在会话中注入上下文；**「会拆镜的导演」与「只负责渲染的视频工位」** 的差异主要来自不同 workspace 的文案与工具策略，再配合 `agents.list[].tools` / `skills` 做能力白名单。
+5. **`sessions_spawn` 与配置的关系**：每次派发时的目标由参数里的 **`agentId`** 指定；父会话能否派发到该 id，受 **`subagents.allowAgents`** 等安全字段约束（见 `src/config/types.agents.ts` 中 `subagents`）。
+
+配置修改可直接编辑 JSON，或使用 **`openclaw config set …`** 写入对应键（与运维文档中远程改配方式一致）。
 
 ### 2.3 核心流转过程
 
@@ -470,14 +481,6 @@ Agent 之间**不能直接网络通信**。所有跨 Agent 的子任务派发必
 - **`runtime="subagent"`（默认）**：子 Agent 在**同一 Gateway 进程内**以异步会话方式执行，隔离级别为会话级（不同 `sessionKey` + Context Engine 裁剪），Gateway 崩溃则全部一起挂。
 - **`runtime="acp"`（需显式配置 `acp.enabled=true` + `acpx` 插件）**：通过 `child_process.spawn` **拉起独立子进程**，父子进程以 NDJSON over stdio 通信，子进程可作为网桥连接远端 Gateway，实现真正的跨机器远程调用。详见 §3.4.1。
 
-> ⚠️ **架构前置约定：严格禁止主动轮询（No-Polling Policy）**
->
-> 传统的软件开发中，`while(status == 'running')` 轮询消耗的仅是廉价的本地 CPU 时钟。但在大语言模型系统（Agent）中，模型本身具备“无状态（Stateless）”特性，每一次调用查询状态工具，系统都必须将**包含长文大纲的历史上下文完整发送给 API 以便模型进行状态推理**。
->
-> 💡 **成本灾难推演**：假设上下文长度为 10k Tokens，单个视频渲染耗时 10 分钟。如果 Agent 每 10 秒去探查一次进度。在这 60 次枯坐等待的过程中，它需要将这 10k Tokens 的前序背景重复阅读整整 60 遍，仅凭空等待就会挥霍掉约 **60万 Input Tokens**。
-> 
-> 因此，OpenClaw 在架构底层确立了一项强制规范：**严禁父 Agent 试图循环打探或调用查询工具去监测 Subagent 的运行状态。**当父 Agent 派发完长耗时子任务后，必须立即终止当前的执行推理（End Turn），进入零物理资源占用的「挂机休眠（Suspended）」状态，主动将后续控制权全权交还给事件驱动系统。
-
 **sessions_spawn 完整请求参数（源自 `SpawnSubagentParams` 类型）:**
 
 **路径一：`runtime="subagent"`（默认，省略 runtime 即走此路径——子 Agent 在同一 Gateway 进程内执行）：**
@@ -650,6 +653,14 @@ flowchart TD
 </details>
 
 ### 3.6 子 Agent 产物回传机制（frozenResultText Push 闭环）
+
+> ⚠️ **架构前置约定：严格禁止主动轮询（No-Polling Policy）**
+>
+> 传统的软件开发中，`while(status == 'running')` 轮询消耗的仅是廉价的本地 CPU 时钟。但在大语言模型系统（Agent）中，模型本身具备“无状态（Stateless）”特性，每一次调用查询状态工具，系统都必须将**包含长文大纲的历史上下文完整发送给 API 以便模型进行状态推理**。
+>
+> 💡 **成本灾难推演**：假设上下文长度为 10k Tokens，单个视频渲染耗时 10 分钟。如果 Agent 每 10 秒去探查一次进度。在这 60 次枯坐等待的过程中，它需要将这 10k Tokens 的前序背景重复阅读整整 60 遍，仅凭空等待就会挥霍掉约 **60万 Input Tokens**。
+> 
+> 因此，OpenClaw 在架构底层确立了一项强制规范：**严禁父 Agent 试图循环打探或调用查询工具去监测 Subagent 的运行状态。**当父 Agent 派发完长耗时子任务后，必须立即终止当前的执行推理（End Turn），进入零物理资源占用的「挂机休眠（Suspended）」状态，主动将后续控制权全权交还给事件驱动系统。
 
 由于父 Agent 被禁止通过主动轮询（Polling）机制获取子任务状态，系统设计了基于事件驱动的 **产物状态推送（Push）闭环机制** 来完成跨 Agent 的数据交接。
 
